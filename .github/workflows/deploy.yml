@@ -1,0 +1,193 @@
+name: Deploy WorkFlow AI Agent
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  AWS_REGION: us-east-1
+
+jobs:
+  test:
+    name: Run Tests
+    runs-on: ubuntu-latest
+    
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+      
+      - name: Install dependencies
+        run: npm ci
+      
+      - name: Run Next.js tests
+        run: npm test
+      
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      
+      - name: Install Python dependencies
+        run: |
+          cd python_backend
+          pip install -r requirements.txt
+          cd ..
+      
+      - name: Run Python tests
+        run: |
+          cd python_backend
+          python -m pytest --tb=short
+          cd ..
+
+  build-and-push:
+    name: Build and Push Images
+    runs-on: ubuntu-latest
+    needs: test
+    permissions:
+      id-token: write
+      contents: read
+    
+    outputs:
+      frontend-image: ${{ steps.image-uri.outputs.frontend-image }}
+      backend-image: ${{ steps.image-uri.outputs.backend-image }}
+    
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Login to ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      
+      - name: Build and push images
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          # Build frontend
+          docker build -t $ECR_REGISTRY/workflow-ai-frontend:$IMAGE_TAG .
+          docker tag $ECR_REGISTRY/workflow-ai-frontend:$IMAGE_TAG $ECR_REGISTRY/workflow-ai-frontend:latest
+          docker push $ECR_REGISTRY/workflow-ai-frontend:$IMAGE_TAG
+          docker push $ECR_REGISTRY/workflow-ai-frontend:latest
+          
+          # Build backend
+          docker build -t $ECR_REGISTRY/workflow-ai-backend:$IMAGE_TAG ./python_backend
+          docker tag $ECR_REGISTRY/workflow-ai-backend:$IMAGE_TAG $ECR_REGISTRY/workflow-ai-backend:latest
+          docker push $ECR_REGISTRY/workflow-ai-backend:$IMAGE_TAG
+          docker push $ECR_REGISTRY/workflow-ai-backend:latest
+      
+      - name: Output image URIs
+        id: image-uri
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          echo "frontend-image=$ECR_REGISTRY/workflow-ai-frontend:$IMAGE_TAG" >> $GITHUB_OUTPUT
+          echo "backend-image=$ECR_REGISTRY/workflow-ai-backend:$IMAGE_TAG" >> $GITHUB_OUTPUT
+
+  deploy:
+    name: Deploy to ECS
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    permissions:
+      id-token: write
+      contents: read
+    
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Update ECS task definitions
+        env:
+          FRONTEND_IMAGE: ${{ needs.build-and-push.outputs.frontend-image }}
+          BACKEND_IMAGE: ${{ needs.build-and-push.outputs.backend-image }}
+        run: |
+          # Update frontend task definition
+          aws ecs update-service \
+            --cluster workflow-ai-cluster \
+            --service workflow-ai-frontend-service \
+            --force-new-deployment \
+            --region ${{ env.AWS_REGION }}
+          
+          # Update backend task definition
+          aws ecs update-service \
+            --cluster workflow-ai-cluster \
+            --service workflow-ai-backend-service \
+            --force-new-deployment \
+            --region ${{ env.AWS_REGION }}
+      
+      - name: Wait for services to stabilize
+        run: |
+          aws ecs wait services-stable \
+            --cluster workflow-ai-cluster \
+            --services workflow-ai-frontend-service workflow-ai-backend-service \
+            --region ${{ env.AWS_REGION }}
+      
+      - name: Run smoke tests
+        run: |
+          # Get ALB DNS
+          ALB_DNS=$(aws elbv2 describe-load-balancers \
+            --query 'LoadBalancers[?LoadBalancerName==`workflow-ai-alb`].DNSName' \
+            --output text \
+            --region ${{ env.AWS_REGION }})
+          
+          # Test health endpoints
+          curl -f "http://$ALB_DNS/api/health" || exit 1
+          curl -f "http://$ALB_DNS/health" || exit 1
+      
+      - name: Notify Slack on success
+        if: success()
+        uses: slackapi/slack-github-action@v1.24.0
+        with:
+          payload: |
+            {
+              "text": "✅ WorkFlow AI Agent deployed successfully",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*Deployment Successful* ✅\n*Commit:* ${{ github.sha }}\n*Author:* ${{ github.actor }}"
+                  }
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+      
+      - name: Notify Slack on failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1.24.0
+        with:
+          payload: |
+            {
+              "text": "❌ WorkFlow AI Agent deployment failed",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*Deployment Failed* ❌\n*Commit:* ${{ github.sha }}\n*Author:* ${{ github.actor }}"
+                  }
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
